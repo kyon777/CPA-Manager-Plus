@@ -2,7 +2,7 @@
 
 > 这是 CPAM 二次修改的**规范清单**。执行“更新 CPAM”前必须先阅读本文件；上游代码只能合并进来，不能覆盖下面列出的行为。
 
-更新时间：2026-11-12
+更新时间：2026-12-12
 项目：`seakee/CPA-Manager-Plus` 的 LO 私有分支  
 个人仓库：`https://github.com/kyon777/CPA-Manager-Plus`  
 工作分支：`lo/custom`  
@@ -1301,3 +1301,10 @@ Token Acquisition's 40-way gate, or CPA auth-file write concurrency.
 - The old local global "delete all re-login" toolbar entry must remain hidden.
   Server inspection compatibility props may retain their legacy behavior; the
   local destructive bulk route is strictly confirmed `account_banned` only.
+
+## 2026-12-12 · v1.14.12 上游合并兼容约定
+
+- 普通刷新与上游静默刷新均保留私有代理投影。关闭「列表实时刷新」时，丢弃尚未返回的被动清单结果；不打断手动刷新和写入后的主动核对。保留当前页历史、首屏延后拉取额度窗口和 Codex 40 路刷新去重。
+- 客户端 Key 消耗排行继续保留本地倍率设置。价格覆盖不足、成本不可用时，不显示虚构的 $0 或倍率金额；倍率只影响前端展示。
+- 保留独立派生库、按邮箱归并和价格数值轻量重算。新事件按上游规则优先识别 effective_service_tier，派生沿用入库后的服务等级。
+- 上游已移除 apps/docs 站点。私有 Manager 配置说明保留在 docs/private-operations/manager-server-{zh,en}.md。生产服务器仍只使用 LACPA-NEW。

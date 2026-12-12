@@ -9,6 +9,7 @@ import {
   DEFAULT_CODEX_INSPECTION_SETTINGS,
   clearCodexInspectionConfigurableSettings,
   loadCodexInspectionConfigurableSettings,
+  mergeXaiInferenceUserAgent,
   normalizeAutoActionMode,
   normalizeConfigurableSettings,
   readConfigurableSettingsFromConfig,
@@ -394,9 +395,14 @@ export const resolveCodexInspectionSettings = (
   settingsOverride?: Partial<CodexInspectionConfigurableSettings> | null
 ): CodexInspectionSettings => {
   const clean = config?.clean ?? null;
+  const configSettings = readConfigurableSettingsFromConfig(config);
   const configurable = normalizeConfigurableSettings({
-    ...readConfigurableSettingsFromConfig(config),
+    ...configSettings,
     ...(settingsOverride ?? {}),
+    xaiInferenceUserAgent: mergeXaiInferenceUserAgent(
+      settingsOverride?.xaiInferenceUserAgent,
+      configSettings.xaiInferenceUserAgent
+    ),
   });
 
   return {
