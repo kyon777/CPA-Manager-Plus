@@ -72,6 +72,7 @@ const resolveModelPriceMutationError = (
   mode: 'save' | 'sync'
 ): string => {
   const code = getUsageServiceErrorCode(error);
+  if (code === 'model_price_revision_changed') return t('model_prices.revision_changed');
   if (code === 'model_price_structure_locked_by_usage_archive') {
     return t('model_prices.structure_locked_by_usage_archive');
   }
@@ -106,8 +107,19 @@ export function ModelPricesPage() {
   const managementKey = useAuthStore((state) => state.managementKey);
   const featureAvailability = usePanelFeatureAvailability();
   const attention = useModelPriceAttention();
-  const { loading, modelPrices, setModelPrices, syncModelPrices, usageServiceAvailable } =
-    useUsageData({ loadUsageEvents: false });
+  const {
+    loading,
+    modelPrices: activePrices,
+    priceProposal,
+    priceBookReady,
+    setModelPrices,
+    syncModelPrices,
+    usageServiceAvailable,
+  } = useUsageData({ loadUsageEvents: false, watchPriceProposal: true });
+  const modelPrices = priceProposal?.prices ?? activePrices;
+  const proposalModels = useMemo(() => new Set(priceProposal?.models), [priceProposal]);
+  const [saving, setSaving] = useState(false);
+  const mutating = useRef(false);
   const [usageSummary, setUsageSummary] = useState<ModelPriceUsageSummaryResponse | null>(null);
   const [usageSummaryLoading, setUsageSummaryLoading] = useState(false);
   const [searchParams] = useSearchParams();
@@ -129,6 +141,15 @@ export function ModelPricesPage() {
   const modelPriceServiceBase = featureAvailability.modelPricesAvailable
     ? featureAvailability.managerServiceBase
     : '';
+
+  const previousProposal = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const previous = previousProposal.current;
+    previousProposal.current = priceProposal?.id;
+    if (previous && !priceProposal && priceBookReady !== false) {
+      void attention.check({ force: true }).catch(() => {});
+    }
+  }, [attention, priceBookReady, priceProposal]);
 
   const syncModels = useMemo(
     () => buildSyncPriceModelsFromSummary(usageSummary, modelPrices),
@@ -193,6 +214,8 @@ export function ModelPricesPage() {
   }, [managementKey, modelPriceServiceBase]);
 
   const handleSync = async () => {
+    if (mutating.current) return;
+    mutating.current = true;
     setSyncing(true);
     const pendingSnapshot = attention.capturePendingSnapshot();
     try {
@@ -200,6 +223,7 @@ export function ModelPricesPage() {
         includeRuntimeModels: true,
       });
       setSyncResult(result);
+      if (result.proposal) return;
       const acknowledgedSnapshot = resolveAcknowledgedPendingModelsAfterSync({
         pendingSnapshot,
         syncModels,
@@ -217,17 +241,24 @@ export function ModelPricesPage() {
     } catch (error: unknown) {
       showNotification(resolveModelPriceMutationError(error, t, 'sync'), 'error');
     } finally {
+      mutating.current = false;
       setSyncing(false);
     }
   };
 
   const savePrices = async (prices: Parameters<typeof setModelPrices>[0]) => {
+    if (mutating.current) return false;
+    mutating.current = true;
+    setSaving(true);
     try {
       await setModelPrices(prices);
       return true;
     } catch (error) {
       showNotification(resolveModelPriceMutationError(error, t, 'save'), 'error');
       return false;
+    } finally {
+      mutating.current = false;
+      setSaving(false);
     }
   };
 
@@ -364,6 +395,7 @@ export function ModelPricesPage() {
             size="xs"
             variant="secondary"
             onClick={() => openManualEditor()}
+            disabled={priceBookReady === false}
             className={styles.toolbarButton}
             data-testid="add-price-button"
           >
@@ -373,6 +405,7 @@ export function ModelPricesPage() {
             size="xs"
             onClick={() => void handleSync()}
             loading={syncing}
+            disabled={saving}
             data-testid="sync-prices-button"
           >
             <span>{t('usage_stats.model_price_sync')}</span>
@@ -384,6 +417,41 @@ export function ModelPricesPage() {
           </Button>
         </div>
       </section>
+
+      {priceProposal && (
+        <section
+          className={styles.proposal}
+          data-testid="price-proposal-status"
+          data-failed={priceProposal.status === 'failed'}
+          role="status"
+        >
+          <div>
+            <strong>{t(`model_prices.proposal_${priceProposal.status}`, { count: priceProposal.models.length })}</strong>
+            <span>{priceProposal.errorCode === 'revision_changed'
+              ? t('model_prices.revision_changed')
+              : priceProposal.errorCode === 'derived_unavailable'
+                ? t('model_prices.derived_unavailable')
+                : priceProposal.status === 'failed'
+                  ? t('model_prices.history_incomplete')
+                  : t('model_prices.proposal_hint')}</span>
+            <small>{priceProposal.models.join(', ')}</small>
+          </div>
+          <div className={styles.actionGroup}>
+            {priceProposal.status === 'failed' && priceProposal.errorCode !== 'revision_changed' && (
+              <Button size="xs" data-testid="price-proposal-retry" disabled={saving || syncing}
+                onClick={() => void savePrices(priceProposal.prices)}>
+                {t('model_prices.proposal_retry')}
+              </Button>
+            )}
+            <Button size="xs" variant="secondary" disabled={saving || syncing}
+              onClick={() => {
+                if (window.confirm(t('model_prices.proposal_discard_confirm'))) void savePrices(activePrices);
+              }}>
+              {t('model_prices.proposal_discard')}
+            </Button>
+          </div>
+        </section>
+      )}
 
       <section className={styles.pricePanel}>
         <div className={styles.panelToolbar}>
@@ -506,6 +574,7 @@ export function ModelPricesPage() {
               </Button>
               <Button
                 size="xs"
+                disabled={saving || syncing || priceBookReady === false}
                 onClick={() => void handleSaveDraft()}
                 data-testid="save-draft-button"
               >
@@ -683,7 +752,11 @@ export function ModelPricesPage() {
                         <div className={styles.modelContent}>
                           <strong>
                             {row.model}
-                            {attention.pendingModels.includes(row.model) ? (
+                            {proposalModels.has(row.model) ? (
+                              <span className={attentionStyles.pendingBadge}>
+                                {t(`model_prices.proposal_badge_${priceProposal?.status}`)}
+                              </span>
+                            ) : !row.hasPrice && attention.pendingModels.includes(row.model) ? (
                               <span
                                 className={attentionStyles.pendingBadge}
                                 data-testid={`pending-badge-${row.model}`}

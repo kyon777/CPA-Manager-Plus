@@ -93,6 +93,30 @@ describe('ModelPricesPage Attention UI', () => {
     vi.spyOn(attentionHook, 'useModelPriceAttention').mockImplementation(() => mockAttentionState);
   });
 
+  it('distinguishes saved proposals from missing prices and offers a retry only on failure', async () => {
+    const result = vi.mocked(usageDataHook.useUsageData).getMockImplementation()!();
+    const proposal = {
+      id: 'p', status: 'pending' as const, models: ['runtime-new-model'],
+      prices: { 'runtime-new-model': { prompt: 2, completion: 3, cache: 0.5 } },
+    };
+    vi.mocked(usageDataHook.useUsageData).mockReturnValue({ ...result, priceProposal: proposal });
+    let renderer: ReactTestRenderer;
+    const view = <MemoryRouter><ModelPricesPage /></MemoryRouter>;
+    await act(async () => { renderer = create(view); });
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'price-proposal-status' })).toHaveLength(1);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'pending-badge-runtime-new-model' })).toHaveLength(0);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'price-proposal-retry' })).toHaveLength(0);
+    vi.mocked(usageDataHook.useUsageData).mockReturnValue({ ...result, priceProposal: { ...proposal, status: 'failed' } });
+    await act(async () => { renderer!.update(<MemoryRouter><ModelPricesPage /></MemoryRouter>); });
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'price-proposal-retry' }).props.onClick(); });
+    expect(mockSetModelPrices).toHaveBeenCalledWith(proposal.prices);
+    vi.mocked(usageDataHook.useUsageData).mockReturnValue({ ...result, modelPrices: proposal.prices });
+    await act(async () => { renderer!.update(<MemoryRouter><ModelPricesPage /></MemoryRouter>); });
+    expect(mockAttentionState.check).toHaveBeenCalledWith({ force: true });
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'pending-badge-runtime-new-model' })).toHaveLength(0);
+    await act(async () => renderer!.unmount());
+  });
+
   it('keeps the existing model price table mounted while usage summary loads', async () => {
     vi.spyOn(usageServiceApi, 'getModelPriceUsageSummary').mockImplementation(
       () => new Promise<Awaited<ReturnType<typeof usageServiceApi.getModelPriceUsageSummary>>>(() => {})

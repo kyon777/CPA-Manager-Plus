@@ -69,6 +69,8 @@ func ModelPriceErrorStatus(err error) int {
 func UsageServiceErrorCode(err error) string {
 	message := err.Error()
 	switch {
+	case strings.Contains(message, "model price configuration changed; reload before saving"):
+		return "model_price_revision_changed"
 	case strings.Contains(message, "connection setup is managed by environment variables"):
 		return "connection_env_managed"
 	case strings.Contains(message, "locked by environment variable"):

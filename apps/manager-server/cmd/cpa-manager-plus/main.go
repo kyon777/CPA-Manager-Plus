@@ -298,6 +298,11 @@ func runServer() {
 	serverResult := make(chan error, 1)
 	go serveHTTPServer(server, listener, stop, serverResult)
 	go serverApp.AppContext().UpdateCheckService.Run(ctx)
+	priceWorkerDone := make(chan struct{})
+	go func() {
+		defer close(priceWorkerDone)
+		serverApp.AppContext().ModelPriceService.RunPriceActivation(ctx)
+	}()
 	if err := serverApp.AppContext().UsageService.StartImportSessionCleanup(ctx); err != nil {
 		log.Printf("[startup] start usage import session cleanup: %v", err)
 	}
@@ -412,6 +417,11 @@ func runServer() {
 	// Stop the isolated worker before Store.Close closes its source/sink
 	// connections. The runtime itself also guards this boundary, making the
 	// sequence safe when shutdown is triggered by a listener error.
+	select {
+	case <-priceWorkerDone:
+	case <-shutdownCtx.Done():
+		log.Printf("shutdown: price activation worker still stopping")
+	}
 	db.StopSeparateDerived(shutdownCtx)
 	if usageArchiveRetentionWorker != nil {
 		if err := usageArchiveRetentionWorker.StopAndWait(shutdownCtx); err != nil {

@@ -11,6 +11,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/response"
 	modelpricesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/modelprice"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
 
 type Handler struct {
@@ -39,24 +40,24 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 		}
 		response.JSON(w, http.StatusOK, summary)
 	case path == "/v0/management/model-prices" && r.Method == http.MethodGet:
-		prices, err := h.App.ModelPriceService.List(r.Context())
+		book, err := h.App.ModelPriceService.Book(r.Context())
 		if err != nil {
 			response.Error(w, http.StatusInternalServerError, err)
 			return
 		}
-		response.JSON(w, http.StatusOK, map[string]any{"prices": prices})
+		response.JSON(w, http.StatusOK, book)
 	case path == "/v0/management/model-prices" && r.Method == http.MethodPut:
 		var req modelpricesvc.UpdateRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			response.Error(w, http.StatusBadRequest, err)
 			return
 		}
-		prices, err := h.App.ModelPriceService.Replace(r.Context(), req.Prices)
+		book, err := h.App.ModelPriceService.SaveBook(r.Context(), req)
 		if err != nil {
 			response.Error(w, modelPriceMutationStatus(err, http.StatusBadRequest), err)
 			return
 		}
-		response.JSON(w, http.StatusOK, map[string]any{"prices": prices})
+		response.JSON(w, priceSaveStatus(book.Proposal), book)
 	case path == "/v0/management/model-prices/sync" && r.Method == http.MethodPost:
 		var req modelpricesvc.SyncRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
@@ -68,13 +69,23 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 			response.Error(w, modelPriceMutationStatus(err, response.ModelPriceErrorStatus(err)), err)
 			return
 		}
-		response.JSON(w, http.StatusOK, result)
+		response.JSON(w, priceSaveStatus(result.Proposal), result)
 	default:
 		response.MethodNotAllowed(w)
 	}
 }
 
+func priceSaveStatus(p *store.PriceProposal) int {
+	if p != nil && p.Status == "pending" {
+		return http.StatusAccepted
+	}
+	return http.StatusOK
+}
+
 func modelPriceMutationStatus(err error, fallback int) int {
+	if errors.Is(err, store.ErrPriceRevision) {
+		return http.StatusConflict
+	}
 	if errors.Is(err, modelpricesvc.ErrStructureChangeAfterRawDeletion) {
 		return http.StatusConflict
 	}

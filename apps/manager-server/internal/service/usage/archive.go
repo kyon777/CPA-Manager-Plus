@@ -1178,7 +1178,7 @@ func (m *archiveManager) writeSegment(runID string, sequence int, records []stor
 				_ = zipper.Close()
 				return fmt.Errorf("usage archive segment %d exceeds %d uncompressed bytes", sequence, m.config.SegmentByteLimit)
 			}
-			appendArchiveEventDigest(segmentDigest, record.EventID, record.EventHash)
+			usagearchive.AppendEventDigest(segmentDigest, record.EventID, record.EventHash)
 			refs = append(refs, store.UsageArchiveRecordRef{EventID: record.EventID, EventHash: record.EventHash})
 			minTimestampMS = min(minTimestampMS, record.TimestampMS)
 			maxTimestampMS = max(maxTimestampMS, record.TimestampMS)
@@ -1482,8 +1482,8 @@ func (m *archiveManager) inspectSegment(segment store.UsageArchiveSegment, overa
 		if inspection.UncompressedBytes > maxArchiveSegmentBytes {
 			return archiveFileInspection{}, fmt.Errorf("usage archive segment %d exceeds %d uncompressed bytes", segment.Sequence, maxArchiveSegmentBytes)
 		}
-		appendArchiveEventDigest(segmentDigest, envelope.EventID, envelope.EventHash)
-		appendArchiveEventDigest(overallDigest, envelope.EventID, envelope.EventHash)
+		usagearchive.AppendEventDigest(segmentDigest, envelope.EventID, envelope.EventHash)
+		usagearchive.AppendEventDigest(overallDigest, envelope.EventID, envelope.EventHash)
 	}
 	if err := scanner.Err(); err != nil {
 		return archiveFileInspection{}, fmt.Errorf("scan usage archive segment %d: %w", segment.Sequence, err)
@@ -1589,13 +1589,6 @@ func compareSegmentInspection(segment store.UsageArchiveSegment, inspection arch
 		return fmt.Errorf("usage archive segment %d metadata mismatch", segment.Sequence)
 	}
 	return nil
-}
-
-func appendArchiveEventDigest(digest hash.Hash, eventID int64, eventHash string) {
-	_, _ = io.WriteString(digest, strconv.FormatInt(eventID, 10))
-	_, _ = digest.Write([]byte{0})
-	_, _ = io.WriteString(digest, eventHash)
-	_, _ = digest.Write([]byte{'\n'})
 }
 
 func atomicWritePrivate(path string, write func(io.Writer) error) (int64, error) {

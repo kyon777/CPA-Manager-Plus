@@ -753,7 +753,17 @@ export interface CredentialRuntimeMetadataResponse {
   items: CredentialRuntimeMetadataItem[];
 }
 
+export interface ModelPriceProposal {
+  id: string;
+  status: 'pending' | 'failed';
+  models: string[];
+  prices: Record<string, ModelPrice>;
+  errorCode?: string;
+}
+
 export interface ModelPricesResponse {
+  revision?: string;
+  proposal?: ModelPriceProposal;
   prices: Record<string, ModelPrice>;
 }
 
@@ -4392,7 +4402,8 @@ export const usageServiceApi = {
   saveModelPrices: async (
     base: string,
     prices: Record<string, ModelPrice>,
-    managementKey?: string
+    managementKey?: string,
+    revision?: string
   ): Promise<ModelPricesResponse> => {
     if (__DEMO_SITE__ && isDemoMode()) {
       return { prices };
@@ -4401,7 +4412,7 @@ export const usageServiceApi = {
     return withUsageServiceError(async () => {
       const response = await axios.put<ModelPricesResponse>(
         buildUrl(base, '/v0/management/model-prices'),
-        { prices },
+        { prices, ...(revision ? { revision } : {}) },
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),
@@ -4637,7 +4648,7 @@ export const usageServiceApi = {
         buildUrl(base, '/v0/management/model-prices/sync'),
         payload,
         {
-          timeout: 45 * 1000,
+          timeout: 180 * 1000,
           headers: authHeaders(managementKey),
         }
       );

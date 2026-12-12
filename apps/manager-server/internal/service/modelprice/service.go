@@ -43,7 +43,8 @@ const defaultSyncProxyResolutionTimeout = 5 * time.Second
 const defaultRuntimeModelDiscoveryTimeout = 5 * time.Second
 
 type UpdateRequest struct {
-	Prices map[string]store.ModelPrice `json:"prices"`
+	Revision string                      `json:"revision,omitempty"`
+	Prices   map[string]store.ModelPrice `json:"prices"`
 }
 
 type SyncRequest struct {
@@ -52,6 +53,8 @@ type SyncRequest struct {
 }
 
 type SyncResult struct {
+	Proposal                   *store.PriceProposal        `json:"proposal,omitempty"`
+	Revision                   string                      `json:"revision,omitempty"`
 	Source                     string                      `json:"source"`
 	Sources                    []string                    `json:"sources,omitempty"`
 	Imported                   int                         `json:"imported"`
@@ -99,6 +102,7 @@ type Service struct {
 	setupResolver                SetupResolver
 	notifierMu                   sync.RWMutex
 	pricesChangedNotifier        func()
+	proposalWake                 chan struct{}
 }
 
 type modelPriceMatchMetadata struct {
@@ -270,6 +274,7 @@ func newMultiSource(
 		store:                        store,
 		syncSources:                  sources,
 		syncSourceTimeout:            defaultSyncSourceTimeout,
+		proposalWake:                 make(chan struct{}, 1),
 		syncProxyTimeout:             defaultSyncProxyResolutionTimeout,
 		runtimeModelDiscoveryTimeout: defaultRuntimeModelDiscoveryTimeout,
 		setupResolver:                resolver,
@@ -311,6 +316,16 @@ func (s *Service) Replace(ctx context.Context, prices map[string]store.ModelPric
 }
 
 func (s *Service) Sync(ctx context.Context, req SyncRequest) (SyncResult, error) {
+	// Snapshot before discovery or fetching. A late catalog must not resurrect
+	// a deletion or replace any edits completed while the network was slow.
+	var baseline store.PriceBook
+	if s.store.SeparateDerivedEnabled() {
+		initial, err := s.store.PriceBook(ctx)
+		if err != nil {
+			return SyncResult{}, err
+		}
+		baseline = initial
+	}
 	effectiveModels := req.Models
 	runtimeModelCount := 0
 	var runtimeDiscoveryErr error
@@ -337,7 +352,7 @@ func (s *Service) Sync(ctx context.Context, req SyncRequest) (SyncResult, error)
 		}
 
 		if len(effectiveModels) == 0 {
-			prices, err := s.store.LoadModelPrices(ctx)
+			book, err := s.store.PriceBook(ctx)
 			if err != nil {
 				return SyncResult{}, err
 			}
@@ -346,7 +361,9 @@ func (s *Service) Sync(ctx context.Context, req SyncRequest) (SyncResult, error)
 				discoveryErrStr = runtimeDiscoveryErr.Error()
 			}
 			return SyncResult{
-				Prices:                     prices,
+				Prices:                     book.Prices,
+				Proposal:                   book.Proposal,
+				Revision:                   book.Revision,
 				RuntimeModelCount:          runtimeModelCount,
 				RuntimeModelDiscoveryError: discoveryErrStr,
 			}, nil
@@ -364,27 +381,37 @@ func (s *Service) Sync(ctx context.Context, req SyncRequest) (SyncResult, error)
 	selection := selectModelPriceCollection(remotePrices, effectiveModels)
 	preserved := []string(nil)
 	if hasFailedSyncSource(sourceResults) {
-		existingPrices, err := s.store.LoadModelPrices(ctx)
-		if err != nil {
-			return SyncResult{}, err
+		if baseline.Prices == nil {
+			baseline, err = s.store.PriceBook(ctx)
+			if err != nil {
+				return SyncResult{}, err
+			}
 		}
-		selection, preserved = preserveFailedSourcePrices(selection, existingPrices, sourceResults, effectiveModels)
+		selection, preserved = preserveFailedSourcePrices(selection, baseline.EditorPrices(), sourceResults, effectiveModels)
 	}
-	result, err := s.store.UpsertSyncedModelPrices(ctx, selection.Prices)
+	var book store.PriceBook
+	var result store.ModelPriceSyncResult
+	if s.store.SeparateDerivedEnabled() {
+		book, result, err = s.store.SavePriceBook(ctx, selection.Prices, true, baseline.Revision)
+		if err == nil {
+			s.afterSave(book)
+		}
+	} else {
+		result, err = s.store.UpsertSyncedModelPrices(ctx, selection.Prices)
+		if err == nil {
+			if result.Imported > 0 {
+				s.notifyPricesChanged()
+			}
+			book, err = s.store.PriceBook(ctx)
+		}
+	}
 	if err != nil {
 		return SyncResult{}, err
 	}
 	for _, modelID := range result.Preserved {
 		delete(selection.Matched, modelID)
 	}
-	if result.Imported > 0 {
-		s.notifyPricesChanged()
-	}
-	prices, err := s.store.LoadModelPrices(ctx)
-	if err != nil {
-		return SyncResult{}, err
-	}
-	selection = filterSelectionFeedback(selection, prices)
+	selection = filterSelectionFeedback(selection, book.EditorPrices())
 	discoveryErrStr := ""
 	if runtimeDiscoveryErr != nil {
 		discoveryErrStr = runtimeDiscoveryErr.Error()
@@ -400,7 +427,9 @@ func (s *Service) Sync(ctx context.Context, req SyncRequest) (SyncResult, error)
 		Preserved:                  preserved,
 		ProxyUsed:                  proxyUsed,
 		SourceResults:              sourceResults,
-		Prices:                     prices,
+		Prices:                     book.Prices,
+		Proposal:                   book.Proposal,
+		Revision:                   book.Revision,
 		RuntimeModelCount:          runtimeModelCount,
 		RuntimeModelDiscoveryError: discoveryErrStr,
 	}, nil

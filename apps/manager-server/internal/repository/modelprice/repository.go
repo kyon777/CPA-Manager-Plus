@@ -268,6 +268,20 @@ func (r *repository) ReplaceAll(ctx context.Context, prices map[string]model.Mod
 		}
 	}
 
+	for id, price := range normalizedPrices {
+		price.UpdatedAtMS = now
+		normalizedPrices[id] = price
+	}
+	if err := WriteValidatedBookTx(ctx, tx, normalizedPrices); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// WriteValidatedBookTx only writes configuration rows. Callers must first
+// validate the rules and prove any structural change can be rebuilt. The
+// transaction also publishes (or removes) the matching proposal atomically.
+func WriteValidatedBookTx(ctx context.Context, tx *sql.Tx, normalizedPrices map[string]model.ModelPrice) error {
 	if _, err := tx.ExecContext(ctx, `delete from model_price_service_tiers`); err != nil {
 		return err
 	}
@@ -278,7 +292,7 @@ func (r *repository) ReplaceAll(ctx context.Context, prices map[string]model.Mod
 		return err
 	}
 	if len(normalizedPrices) == 0 {
-		return tx.Commit()
+		return nil
 	}
 
 	stmt, err := tx.PrepareContext(ctx, `insert into model_prices (
@@ -317,7 +331,7 @@ func (r *repository) ReplaceAll(ctx context.Context, prices map[string]model.Mod
 			nullString(price.Source),
 			nullString(price.SourceModelID),
 			nullString(price.RawJSON),
-			now,
+			price.UpdatedAtMS,
 			nullInt(price.SyncedAtMS),
 		); err != nil {
 			return err
@@ -329,7 +343,7 @@ func (r *repository) ReplaceAll(ctx context.Context, prices map[string]model.Mod
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (r *repository) UpsertSynced(ctx context.Context, prices map[string]model.ModelPrice) (model.ModelPriceSyncResult, error) {

@@ -35,6 +35,8 @@ export interface UseUsageDataReturn {
   error: string;
   lastRefreshedAt: Date | null;
   modelPrices: Record<string, ModelPrice>;
+  priceProposal?: ModelPricesResponse['proposal'];
+  priceBookReady?: boolean;
   apiKeyAliases: ApiKeyAlias[];
   usageServiceAvailable: boolean;
   setModelPrices: (prices: Record<string, ModelPrice>) => Promise<void>;
@@ -59,10 +61,12 @@ export interface UsageImportOptions {
 
 export interface UseUsageDataOptions {
   loadUsageEvents?: boolean;
+  watchPriceProposal?: boolean;
 }
 
 export function useUsageData({
   loadUsageEvents = true,
+  watchPriceProposal = false,
 }: UseUsageDataOptions = {}): UseUsageDataReturn {
   const managementKey = useAuthStore((state) => state.managementKey);
   const apiBase = useAuthStore((state) => state.apiBase);
@@ -72,6 +76,16 @@ export function useUsageData({
   const [error, setError] = useState('');
   const [lastRefreshedAt, setLastRefreshedAt] = useState<Date | null>(null);
   const [modelPrices, setModelPricesState] = useState<Record<string, ModelPrice>>({});
+  const [priceProposal, setPriceProposal] = useState<ModelPricesResponse['proposal']>();
+  const priceRevision = useRef<string | undefined>(undefined);
+  const priceRequest = useRef(0);
+  const priceMutation = useRef<number | null>(null);
+  const [priceBookReady, setPriceBookReady] = useState(false);
+  const acceptBook = useCallback((book: ModelPricesResponse) => {
+    priceRevision.current = book.revision;
+    setModelPricesState(book.prices ?? {});
+    setPriceProposal(book.proposal);
+  }, []);
   const [apiKeyAliases, setApiKeyAliases] = useState<ApiKeyAlias[]>([]);
   const [usageServiceAvailable, setUsageServiceAvailable] = useState(false);
   const requestIdRef = useRef(0);
@@ -95,6 +109,15 @@ export function useUsageData({
     return () => { aliasRequestIdRef.current += 1; };
   }, [apiBase, managementKey, modelPriceServiceBase]);
 
+  useLayoutEffect(() => {
+    priceRevision.current = undefined;
+    priceMutation.current = null;
+    setPriceBookReady(false);
+    setPriceProposal(undefined);
+    setModelPricesState({});
+    return () => { priceRequest.current += 1; };
+  }, [apiBase, managementKey, modelPriceServiceBase]);
+
   const getModelPricesFromApi = useCallback(async (): Promise<ModelPricesResponse> => {
     if (!modelPriceServiceBase) {
       return { prices: {} };
@@ -114,7 +137,9 @@ export function useUsageData({
       if (!modelPriceServiceBase) {
         throw new Error('model_price_api_unavailable');
       }
-      return usageServiceApi.saveModelPrices(modelPriceServiceBase, prices, managementKey);
+      return priceRevision.current
+        ? usageServiceApi.saveModelPrices(modelPriceServiceBase, prices, managementKey, priceRevision.current)
+        : usageServiceApi.saveModelPrices(modelPriceServiceBase, prices, managementKey);
     },
     [managementKey, modelPriceServiceBase]
   );
@@ -179,26 +204,68 @@ export function useUsageData({
   );
 
   const loadModelPricesFromStorage = useCallback(async () => {
+    const request = ++priceRequest.current;
     const fallbackPrices = loadModelPrices();
     try {
       const response = await getModelPricesFromApi();
-      const apiPrices = response.prices ?? {};
-      if (Object.keys(apiPrices).length > 0) {
-        setModelPricesState(apiPrices);
+      if (priceRequest.current !== request) return;
+      priceRevision.current = response.revision;
+      if (response.proposal || Object.keys(response.prices ?? {}).length > 0) {
+        acceptBook(response);
+        setPriceBookReady(true);
         clearModelPrices();
         return;
       }
       if (Object.keys(fallbackPrices).length > 0) {
         const migrated = await saveModelPricesToApi(fallbackPrices);
-        setModelPricesState(migrated.prices ?? fallbackPrices);
+        if (priceRequest.current !== request) return;
+        acceptBook({ ...migrated, prices: migrated.prices ?? fallbackPrices });
+        setPriceBookReady(true);
         clearModelPrices();
         return;
       }
-      setModelPricesState({});
+      acceptBook(response);
+      setPriceBookReady(true);
     } catch {
-      setModelPricesState(fallbackPrices);
+      if (priceRequest.current !== request) return;
+      if (!modelPriceServiceBase) {
+        setModelPricesState(fallbackPrices);
+      } else if (watchPriceProposal) {
+        useNotificationStore.getState().showNotification(i18n.t('notification.refresh_failed'), 'error');
+      }
     }
-  }, [getModelPricesFromApi, saveModelPricesToApi]);
+  }, [acceptBook, getModelPricesFromApi, modelPriceServiceBase, saveModelPricesToApi, watchPriceProposal]);
+
+  // Only the editor polls, and never while a previous poll is in flight.
+  // A delayed response must not overwrite an in-progress mutation or another Manager.
+  useEffect(() => {
+    if (!watchPriceProposal || !modelPriceServiceBase || priceProposal?.status !== 'pending') return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      if (priceMutation.current !== null) {
+        timer = setTimeout(poll, 3000);
+        return;
+      }
+      const request = priceRequest.current;
+      try {
+        const next = await getModelPricesFromApi();
+        if (cancelled) return;
+        if (request === priceRequest.current) {
+          acceptBook(next);
+          if (next.proposal?.status !== 'pending') return;
+        }
+      } catch {
+        // Keep the last saved proposal visible through transient network errors.
+      }
+      if (!cancelled) timer = setTimeout(poll, 3000);
+    };
+    timer = setTimeout(poll, 3000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [acceptBook, getModelPricesFromApi, modelPriceServiceBase, priceProposal?.id, priceProposal?.status, watchPriceProposal]);
 
   const loadApiKeyAliases = useCallback(async () => {
     const requestId = aliasRequestIdRef.current + 1;
@@ -265,11 +332,19 @@ export function useUsageData({
       }
 
       // A Manager rejection is not a successful browser-only save.
-      const response = await saveModelPricesToApi(prices);
-      setModelPricesState(response.prices ?? prices);
-      clearModelPrices();
+      if (!priceBookReady) throw new Error('model_price_api_unavailable');
+      const request = ++priceRequest.current;
+      priceMutation.current = request;
+      try {
+        const response = await saveModelPricesToApi(prices);
+        if (priceRequest.current !== request) return;
+        acceptBook({ ...response, prices: response.prices ?? prices });
+        clearModelPrices();
+      } finally {
+        if (priceMutation.current === request) priceMutation.current = null;
+      }
     },
-    [localModelPricesAvailable, saveModelPricesToApi]
+    [acceptBook, localModelPricesAvailable, priceBookReady, saveModelPricesToApi]
   );
 
   const syncModelPrices = useCallback(
@@ -279,12 +354,20 @@ export function useUsageData({
         includeRuntimeModels?: boolean;
       }
     ) => {
-      const response = await syncModelPricesFromApi(models, options);
-      setModelPricesState(response.prices ?? {});
-      clearModelPrices();
-      return response;
+      const request = ++priceRequest.current;
+      priceMutation.current = request;
+      try {
+        const response = await syncModelPricesFromApi(models, options);
+        if (priceRequest.current !== request) return response;
+        acceptBook(response);
+        setPriceBookReady(true);
+        clearModelPrices();
+        return response;
+      } finally {
+        if (priceMutation.current === request) priceMutation.current = null;
+      }
     },
-    [syncModelPricesFromApi]
+    [acceptBook, syncModelPricesFromApi]
   );
 
   return {
@@ -293,6 +376,8 @@ export function useUsageData({
     error,
     lastRefreshedAt,
     modelPrices,
+    priceProposal,
+    priceBookReady: localModelPricesAvailable || priceBookReady,
     apiKeyAliases,
     usageServiceAvailable: managerServiceAvailable || usageServiceAvailable,
     setModelPrices,

@@ -62,7 +62,7 @@ describe('useUsageData model price persistence', () => {
   let latest: UseUsageDataReturn;
 
   function Harness() {
-    const result = useUsageData({ loadUsageEvents: false });
+    const result = useUsageData({ loadUsageEvents: false, watchPriceProposal: true });
     useEffect(() => {
       latest = result;
     }, [result]);
@@ -99,7 +99,45 @@ describe('useUsageData model price persistence', () => {
 
   afterEach(() => {
     act(() => renderer?.unmount());
+    vi.useRealTimers();
     renderer = undefined;
+  });
+
+  it('never saves an empty editor over a price book that has not loaded yet', async () => {
+    mocks.getModelPrices.mockReturnValueOnce(new Promise(() => {}));
+    await renderHook();
+    expect(latest.priceBookReady).toBe(false);
+    await expect(latest.setModelPrices(changedPrices)).rejects.toThrow('model_price_api_unavailable');
+    expect(mocks.saveModelPrices).not.toHaveBeenCalled();
+  });
+
+  it('keeps active rates separate, persists the editor revision, and stops polling on activation', async () => {
+    vi.useFakeTimers();
+    const proposal = { id: 'p1', status: 'pending', models: ['new-model'], prices: changedPrices };
+    mocks.getModelPrices.mockResolvedValueOnce({ prices: savedPrices, revision: 'r1', proposal });
+    await renderHook();
+    expect(latest.modelPrices).toEqual(savedPrices);
+    expect(latest.priceProposal?.prices).toEqual(changedPrices);
+    mocks.saveModelPrices.mockResolvedValueOnce({ prices: savedPrices, proposal, revision: 'r2' });
+    await act(async () => { await latest.setModelPrices(changedPrices); });
+    expect(mocks.saveModelPrices).toHaveBeenCalledWith('http://manager.local', changedPrices, 'test-key', 'r1');
+    mocks.getModelPrices.mockResolvedValue({ prices: changedPrices, revision: 'r3' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3500); });
+    expect(latest.priceProposal).toBeUndefined();
+    expect(latest.modelPrices).toEqual(changedPrices);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+    expect(mocks.getModelPrices).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not migrate browser prices over a saved first proposal', async () => {
+    mocks.loadLocalPrices.mockReturnValue(savedPrices);
+    mocks.getModelPrices.mockResolvedValueOnce({ prices: {}, revision: 'r1', proposal: {
+      id: 'p', models: ['new-model'], status: 'failed', prices: changedPrices,
+    } });
+    await renderHook();
+    expect(mocks.saveModelPrices).not.toHaveBeenCalled();
+    expect(latest.modelPrices).toEqual({});
+    expect(latest.priceProposal?.status).toBe('failed');
   });
 
   it('waits for server confirmation and then uses the canonical prices', async () => {

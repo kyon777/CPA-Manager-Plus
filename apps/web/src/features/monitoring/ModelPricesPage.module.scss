@@ -17,6 +17,35 @@
   color: var(--pricing-ink);
 }
 
+.proposal {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 10px 14px;
+  color: var(--pricing-ink);
+  background: var(--pricing-accent-soft);
+  border: 1px solid var(--pricing-line);
+  border-radius: 12px;
+  font-size: 13px;
+
+  > div:first-child {
+    display: grid;
+    gap: 4px;
+    flex: 1 1 320px;
+    min-width: 0;
+  }
+
+  small {
+    overflow-wrap: anywhere;
+    color: var(--pricing-muted);
+  }
+
+  &[data-failed='true'] strong {
+    color: var(--pricing-red);
+  }
+}
+
 .actionBar,
 .pricePanel {
   min-width: 0;

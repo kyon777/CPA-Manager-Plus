@@ -22,6 +22,7 @@ import (
 
 type separateDerivedRuntime struct {
 	sourceDB      *sql.DB
+	archiveDir    string
 	derivedDB     *sql.DB
 	source        derivedstore.Source
 	sink          derivedstore.Sink
@@ -93,6 +94,7 @@ func (s *Store) ConfigureDerivedStorage(ctx context.Context, cfg config.Config) 
 	}
 	runtime := &separateDerivedRuntime{
 		sourceDB:      sourceDB,
+		archiveDir:    cfg.UsageArchiveDir,
 		derivedDB:     derivedDB,
 		sourceRollups: usagerollup.New(sourceDB),
 		sourcePricing: usagepricing.New(sourceDB),
