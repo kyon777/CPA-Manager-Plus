@@ -326,8 +326,33 @@ func (w *RateLimitAutoDisableWorker) handleCandidateLocked(ctx context.Context, 
 
 	log.Printf("[quota-auto-disable] quota limit reached for auth file %q account=%q provider=%q resetAt=%s, disabling", candidate.FileName, candidate.DisplayAccount, candidate.Provider, candidate.ResetAt.Format(time.RFC3339))
 	if err := w.patchAuthFileTarget(ctx, candidate.BaseURL, candidate.ManagementKey, target, true); err != nil {
-		log.Printf("[quota-auto-disable] failed to disable auth file %q: %v", candidate.FileName, err)
-		return
+		if !errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("[quota-auto-disable] failed to disable auth file %q: %v", candidate.FileName, err)
+			return
+		}
+
+		// CPA can finish the write after the client-side action deadline.  Do not
+		// leave that credential disabled without the durable CPAMP-owned recovery
+		// record: re-read the exact verified runtime target through a short,
+		// detached context before accepting the ambiguous result.
+		reconcileCtx, cancelReconcile := detachedAuthFileMutationContext(ctx, w.compensationTimeout)
+		reconciledTarget, reconciled, reconcileErr := w.currentAuthFileTarget(
+			reconcileCtx,
+			candidate.BaseURL,
+			candidate.ManagementKey,
+			authFileTargetIdentity(target.File),
+		)
+		cancelReconcile()
+		if reconcileErr != nil {
+			log.Printf("[quota-auto-disable] disable auth file %q timed out and reconciliation failed: %v", candidate.FileName, reconcileErr)
+			return
+		}
+		if !reconciled || !reconciledTarget.File.Disabled {
+			log.Printf("[quota-auto-disable] disable auth file %q timed out and was not confirmed disabled", candidate.FileName)
+			return
+		}
+		target = reconciledTarget
+		log.Printf("[quota-auto-disable] disable auth file %q timed out but CPA confirmed disabled; persisting CPAMP-owned auto-enable", candidate.FileName)
 	}
 	disabledAtMS := time.Now().UnixMilli()
 	if disabledAtMS < observedEnabledAtMS {
@@ -1483,6 +1508,17 @@ func (w *RateLimitAutoDisableWorker) currentAuthFileTarget(ctx context.Context, 
 		return cpaauthfiles.StatusMutationTarget{}, false, err
 	}
 	return target, true, nil
+}
+
+func authFileTargetIdentity(file authFile) cpaauthfiles.Identity {
+	return cpaauthfiles.Identity{
+		AuthFileName:      file.Name,
+		RuntimeID:         file.ID,
+		AuthIndex:         file.AuthIndex,
+		Provider:          file.Provider,
+		AccountSnapshot:   file.AccountSnapshot,
+		AccountIDSnapshot: file.AccountID,
+	}
 }
 
 func quotaActionAccountSnapshot(fileName string, value string) string {

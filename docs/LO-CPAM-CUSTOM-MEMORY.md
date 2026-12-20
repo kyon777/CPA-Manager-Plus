@@ -2,7 +2,7 @@
 
 > 这是 CPAM 二次修改的**规范清单**。执行“更新 CPAM”前必须先阅读本文件；上游代码只能合并进来，不能覆盖下面列出的行为。
 
-更新时间：2026-12-12
+更新时间：2026-12-20
 项目：`seakee/CPA-Manager-Plus` 的 LO 私有分支  
 个人仓库：`https://github.com/kyon777/CPA-Manager-Plus`  
 工作分支：`lo/custom`  
@@ -1315,3 +1315,29 @@ Token Acquisition's 40-way gate, or CPA auth-file write concurrency.
 - 已有模型只改单价（含缓存、提示、补全、服务等级）立即生效。新增、删除、上下文阈值变化先写入 settings.model_price_proposal_v1；混合提交只隔离结构发生变化的模型。接口 prices 始终是正式价，proposal 是价格编辑器的待生效全量配置，不得直接用于仪表盘、凭证列表或下游计算。
 - 单个后台任务在启动、保存唤醒和定时兜底时检查待办。只读检查保留投影、归档事件索引和已验证压缩文件 SHA-256，无须逐条恢复归档。正式切换前再核对配置版本、源库及归档边界；正常在线增量不得导致反复重试。切换成功后通知既有独立派生引擎，不改变数值轻量重算与结构重放的分工。
 - 同步不得覆盖手动价格、待删除项和拉取期间的新编辑。冲突返回 409；校验失败保留旧价和待办，支持重新校验或撤销。仅价格页在 pending 时每 3 秒单飞查询，其他页面只用正式价。部署不需要新环境变量、数据库重建或重启 CPA Core。
+
+## 2026-12-20 · 额度自动禁用超时后的恢复任务确认（must retain）
+
+This is a CPAM Manager Server worker-only reliability fix. It must never
+modify, build, restart, or deploy CPA Core / `cli-proxy-api`; it does not alter
+quota detection, pricing, billing, credentials, request routing, or the
+frontend.
+
+- A quota-driven credential disable still uses the existing exact verified
+  CPA runtime target, the existing mutation coordinator, and the existing
+  30-second action timeout.
+- If that disable returns a `context deadline exceeded`, CPAM must treat the
+  outcome as **ambiguous**, rather than immediately declaring it failed. Under
+  a short detached, bounded context, it must re-resolve the exact same runtime
+  credential identity (`name`, runtime id, auth index, provider, account and
+  workspace evidence).
+- Only when the re-read verifies that exact credential is now `disabled=true`
+  may CPAM persist its existing `quota_cooldowns` ownership record and recovery
+  time. This guarantees the existing due worker can auto-enable it at the
+  quota reset after a CPA write completed but its HTTP response timed out.
+- A missing, changed, still-enabled, ambiguous, or unverified target must not
+  receive a cooldown ownership record and must never be automatically enabled.
+  This preserves manual-disable safety and fail-closed identity behavior.
+- Required regressions: a timed-out PATCH that CPA applied persists one active
+  recovery record; a timed-out PATCH that leaves CPA enabled persists none;
+  the full quota worker suite remains green.

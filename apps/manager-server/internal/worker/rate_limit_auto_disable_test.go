@@ -2820,6 +2820,162 @@ func TestRateLimitAutoDisableWorkerPersistsAndRecoversAfterRestart(t *testing.T)
 	}
 }
 
+func TestRateLimitAutoDisableWorkerPersistsCooldownWhenTimedOutDisableWasApplied(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	var mu sync.Mutex
+	disabled := false
+	getCalls := 0
+	patchCalls := 0
+	client := &http.Client{Transport: workerRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.Method + " " + r.URL.Path {
+		case http.MethodGet + " /v0/management/auth-files":
+			mu.Lock()
+			getCalls++
+			currentDisabled := disabled
+			mu.Unlock()
+			body := fmt.Sprintf(
+				`[{"id":"runtime-codex-auth-1","name":"codex-auth.json","auth_index":"auth-1","provider":"codex","account":"user@example.com","account_id":"workspace-1","disabled":%t}]`,
+				currentDisabled,
+			)
+			return workerHTTPResponse(r, io.NopCloser(strings.NewReader(body))), nil
+		case http.MethodPatch + " /v0/management/auth-files/status":
+			var payload struct {
+				Disabled bool `json:"disabled"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			disabled = payload.Disabled
+			patchCalls++
+			mu.Unlock()
+			if payload.Disabled {
+				// CPA applied the mutation before CPAM lost the response.
+				return nil, context.DeadlineExceeded
+			}
+			return workerHTTPResponse(r, io.NopCloser(strings.NewReader(`{"ok":true}`))), nil
+		default:
+			return workerHTTPResponse(r, io.NopCloser(strings.NewReader(`{"error":"not found"}`))), nil
+		}
+	})}
+
+	resetAt := time.Now().Add(time.Hour)
+	worker := NewRateLimitAutoDisableWorker(st)
+	worker.client = client
+	worker.handleCandidate(context.Background(), quotaAutoDisableCandidate{
+		BaseURL:         "http://cpa.test",
+		ManagementKey:   "mgmt",
+		FileName:        "codex-auth.json",
+		AuthIndex:       "auth-1",
+		DisplayAccount:  "user@example.com",
+		AccountSnapshot: "user@example.com",
+		AccountID:       "workspace-1",
+		Provider:        "codex",
+		ReasonCode:      quotaReasonCodexUsageLimit,
+		WindowKind:      "five_hour",
+		ResetAt:         resetAt,
+		EventHash:       "evt-timeout-applied-disable",
+	})
+
+	mu.Lock()
+	currentDisabled := disabled
+	currentGetCalls := getCalls
+	currentPatchCalls := patchCalls
+	mu.Unlock()
+	if !currentDisabled || currentPatchCalls != 1 {
+		t.Fatalf("disable state=%v patchCalls=%d, want applied once", currentDisabled, currentPatchCalls)
+	}
+	if currentGetCalls < 2 {
+		t.Fatalf("auth-file reads=%d, want initial verification plus timeout reconciliation", currentGetCalls)
+	}
+
+	active, err := st.QuotaCooldowns.ListActive(context.Background())
+	if err != nil {
+		t.Fatalf("list active cooldowns: %v", err)
+	}
+	if len(active) != 1 {
+		t.Fatalf("active cooldowns = %#v, want CPAMP-owned recovery after applied timeout", active)
+	}
+	if active[0].AuthFileName != "codex-auth.json" || active[0].AuthIndex != "auth-1" ||
+		active[0].RecoverAtMS != resetAt.UnixMilli() || active[0].PreDisabledState ||
+		active[0].EventHash != "evt-timeout-applied-disable" {
+		t.Fatalf("persisted timeout recovery = %#v", active[0])
+	}
+
+	worker.setRuntimeConfig("http://cpa.test", "mgmt")
+	worker.enableDue(context.Background(), resetAt.Add(time.Second))
+	mu.Lock()
+	currentDisabled = disabled
+	currentPatchCalls = patchCalls
+	mu.Unlock()
+	if currentDisabled || currentPatchCalls != 2 {
+		t.Fatalf("recovery state=%v patchCalls=%d, want one automatic enable after reset", currentDisabled, currentPatchCalls)
+	}
+	active, err = st.QuotaCooldowns.ListActive(context.Background())
+	if err != nil {
+		t.Fatalf("list active cooldowns after recovery: %v", err)
+	}
+	if len(active) != 0 {
+		t.Fatalf("active cooldowns after recovery = %#v, want none", active)
+	}
+}
+
+func TestRateLimitAutoDisableWorkerDoesNotPersistCooldownWhenTimedOutDisableWasNotApplied(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	getCalls := 0
+	client := &http.Client{Transport: workerRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.Method + " " + r.URL.Path {
+		case http.MethodGet + " /v0/management/auth-files":
+			getCalls++
+			return workerHTTPResponse(r, io.NopCloser(strings.NewReader(
+				`[{"id":"runtime-codex-auth-1","name":"codex-auth.json","auth_index":"auth-1","provider":"codex","account":"user@example.com","account_id":"workspace-1","disabled":false}]`,
+			))), nil
+		case http.MethodPatch + " /v0/management/auth-files/status":
+			return nil, context.DeadlineExceeded
+		default:
+			return workerHTTPResponse(r, io.NopCloser(strings.NewReader(`{"error":"not found"}`))), nil
+		}
+	})}
+
+	worker := NewRateLimitAutoDisableWorker(st)
+	worker.client = client
+	worker.handleCandidate(context.Background(), quotaAutoDisableCandidate{
+		BaseURL:         "http://cpa.test",
+		ManagementKey:   "mgmt",
+		FileName:        "codex-auth.json",
+		AuthIndex:       "auth-1",
+		DisplayAccount:  "user@example.com",
+		AccountSnapshot: "user@example.com",
+		AccountID:       "workspace-1",
+		Provider:        "codex",
+		ReasonCode:      quotaReasonCodexUsageLimit,
+		WindowKind:      "five_hour",
+		ResetAt:         time.Now().Add(time.Hour),
+		EventHash:       "evt-timeout-not-applied-disable",
+	})
+
+	if getCalls < 2 {
+		t.Fatalf("auth-file reads=%d, want timeout reconciliation", getCalls)
+	}
+	active, err := st.QuotaCooldowns.ListActive(context.Background())
+	if err != nil {
+		t.Fatalf("list active cooldowns: %v", err)
+	}
+	if len(active) != 0 {
+		t.Fatalf("active cooldowns = %#v, want none when CPA remained enabled", active)
+	}
+}
+
 func TestRateLimitAutoDisableWorkerStartsNewCycleAfterExternalEnable(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
 	if err != nil {
